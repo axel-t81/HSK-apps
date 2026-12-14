@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 from .errors import ConfigurationError, SummaryError
 from .util import json_hash
 
-PROMPT_VERSION = "2026-11-26.1"
+PROMPT_VERSION = "2026-12-15.1"
 SYSTEM_PROMPT = """You prepare a grounded English educational digest about Chinese bookkeeping,
 small businesses, and tax obligations. Its goal is to help the reader understand the zeitgeist,
 structure, and environment of local Chinese small-business bookkeepers, their clients, and the
@@ -62,7 +62,9 @@ caveats, URLs, Markdown, or advice. Preserve the distinction between reported fa
 inference, and preserve the disclaimer that practitioner perspectives are not consensus.
 Use natural, concise Simplified Chinese and standard mainland bookkeeping and tax terminology,
 such as 代理记账, 小规模纳税人, 数电发票, 增值税, 纳税申报, and 企业所得税汇算清缴 where
-those terms accurately match the English. Return only the complete translated JSON object."""
+those terms accurately match the English. Mirror the English notation for numbers: digits stay
+digits (20 minutes → 20分钟, 4.32 million → 432万) and a number written in words stays in Chinese
+numerals (nine provinces → 九个省市). Return only the complete translated JSON object."""
 
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):

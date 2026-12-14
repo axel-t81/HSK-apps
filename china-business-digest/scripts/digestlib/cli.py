@@ -7,7 +7,7 @@ from pathlib import Path
 from . import __version__
 from .collect import collect_sources
 from .config import load_configuration
-from .emailer import SMTPConfig, send_email
+from .emailer import DeliveryError, DeliveryNotSent, SMTPConfig, send_email
 from .errors import DigestError
 from .http import Fetcher
 from .state import State, exclusive_file_lock
@@ -16,9 +16,19 @@ from .summarize_client import OpenAICompatibleClient
 from .util import CHINA_TZ, atomic_write_text, utc_now
 
 
-def collection_notes(result, sources):
+UNRESOLVED_NOTE = (
+    "Delivery of the {date} digest is unresolved: it may or may not have reached you. "
+    "If it arrived: send --date {date} --mark-sent; to resend: send --date {date} --force"
+)
+
+
+def collection_notes(result, sources, unresolved=()):
     names = {source.id: source.name for source in sources}
-    notes = [f"{names.get(source_id, source_id)}: {message}" for source_id, message in result.errors.items()]
+    # An undelivered earlier digest matters more than collection detail, so it leads.
+    notes = [UNRESOLVED_NOTE.format(date=date) for date in list(unresolved)[:2]]
+    if len(unresolved) > 2:
+        notes.append(f"{len(unresolved) - 2} further digest deliveries are unresolved.")
+    notes.extend(f"{names.get(source_id, source_id)}: {message}" for source_id, message in result.errors.items())
     if result.mode == "recent_unread":
         notes.append("No fresh items survived; showing previously unsent items from the seven-day fallback window.")
     elif result.mode == "learning_only":
@@ -84,14 +94,49 @@ def print_collection(result, candidate_path):
     print(f"Candidates: {candidate_path}")
 
 
-def deliver_smtp(config, subject, text_body, html_body):
+def deliver_smtp(config, subject, text_body, html_body, state=None, run_date=None, keys=(), was_sent=False):
+    """Deliver and record exactly what is known about the outcome.
+
+    Neither failure blocks later days. A message the server never accepted is recorded as
+    `failed` and its items are released; an uncertain one stays `sending` and is disclosed
+    in later digests until it is resolved.
+    """
     try:
         send_email(config, subject, text_body, html_body)
-    except (smtplib.SMTPException, OSError) as error:
+    except DeliveryNotSent as error:
+        retryable = state is not None and not was_sent
+        if retryable:
+            state.fail_run(run_date, keys)
+        advice = (
+            f"Run 'send --date {run_date}' to retry the saved digest, or leave it: "
+            "its items are available again for later digests."
+            if retryable else f"Run 'send --date {run_date} --force' to retry the saved digest."
+        )
         raise DigestError(
-            "SMTP delivery failed or had an uncertain result. Check the mailbox and saved preview; "
-            "use send --force only after deciding whether a resend is needed."
+            "SMTP delivery failed before the message was accepted, so it was not sent "
+            f"({error.cause}). Later runs are not blocked. {advice}"
         ) from error
+    except (DeliveryError, smtplib.SMTPException, OSError) as error:
+        cause = error.cause if isinstance(error, DeliveryError) else f"{type(error).__name__}: {error}"
+        raise DigestError(
+            f"SMTP delivery outcome is uncertain ({' '.join(str(cause).split())[:240]}). "
+            f"The digest for {run_date} is saved and later runs are not blocked. "
+            f"Check the mailbox, then run 'send --date {run_date} --mark-sent' if it arrived "
+            f"or 'send --date {run_date} --force' to resend deliberately."
+        ) from error
+
+
+def deliver_saved(state, existing, run_date, message):
+    """Deliver a digest generated earlier, without collecting or calling the model again."""
+    keys = json.loads(existing["candidate_keys_json"])
+    config = SMTPConfig.from_environment()
+    deliver_smtp(
+        config, existing["subject"], existing["text_body"], existing["html_body"],
+        state=state, run_date=run_date, keys=keys, was_sent=existing["status"] == "sent",
+    )
+    state.mark_items_processed(keys)
+    state.mark_sent(run_date)
+    print(message)
 
 
 def run_command(args, root):
@@ -107,50 +152,46 @@ def run_command(args, root):
         with State(build_dir / "state.sqlite3") as state:
             if args.command == "send":
                 existing = state.get_run(run_date)
-                unresolved = [
-                    row["run_date"] for row in state.get_pending_runs()
-                    if row["run_date"] != run_date
-                ]
-                if args.force or args.mark_sent:
+                if args.mark_sent:
                     if not existing:
-                        message = (
-                            f"No saved delivery exists for {run_date}; "
-                            "--force and --mark-sent only resolve an existing saved digest."
+                        raise DigestError(
+                            f"No saved delivery exists for {run_date}; --mark-sent only resolves an existing saved digest."
                         )
-                        if unresolved:
-                            message += (
-                                " Resolve the interrupted delivery for "
-                                f"{', '.join(unresolved)} first."
-                            )
-                        raise DigestError(message)
-                    if args.mark_sent:
-                        if existing["status"] == "sent":
-                            print(f"The digest for {run_date} was already sent; nothing to mark.")
-                            return
-                        state.mark_sent(run_date)
-                        print("The saved digest was marked as delivered without resending.")
+                    if existing["status"] == "sent":
+                        print(f"The digest for {run_date} was already sent; nothing to mark.")
                         return
-                    config = SMTPConfig.from_environment()
-                    deliver_smtp(config, existing["subject"], existing["text_body"], existing["html_body"])
+                    state.mark_items_processed(json.loads(existing["candidate_keys_json"]))
                     state.mark_sent(run_date)
-                    print("The saved digest was deliberately resent.")
+                    print("The saved digest was marked as delivered without resending.")
+                    return
+                if args.force:
+                    if not existing:
+                        raise DigestError(
+                            f"No saved delivery exists for {run_date}; --force only resolves an existing saved digest."
+                        )
+                    deliver_saved(state, existing, run_date, "The saved digest was deliberately resent.")
                     return
                 if existing:
                     if existing["status"] == "sent":
                         print(f"A digest was already sent for {run_date}; no duplicate was sent.")
                         return
+                    if existing["status"] == "failed":
+                        # The server never accepted it, so retrying cannot duplicate anything.
+                        print(f"The saved digest for {run_date} was not delivered earlier; retrying it without collecting again.")
+                        deliver_saved(state, existing, run_date, "The saved digest was delivered on retry.")
+                        return
                     raise DigestError(
-                        f"An interrupted or uncertain delivery exists for {run_date}. "
+                        f"An uncertain delivery exists for {run_date}. "
                         "Check the mailbox and saved preview, then use send --force to resend, "
                         "or send --mark-sent if the message arrived."
                     )
-                if unresolved:
-                    raise DigestError(
-                        f"An interrupted or uncertain delivery exists for {', '.join(unresolved)}. "
-                        "Check the mailbox and saved preview, then resolve it with "
-                        "'send --date <date> --force' to resend deliberately, or "
-                        "'send --date <date> --mark-sent' if the message arrived."
-                    )
+
+            # An uncertain earlier delivery is disclosed rather than allowed to stop later days.
+            unresolved = sorted(
+                row["run_date"] for row in state.get_pending_runs() if row["run_date"] != run_date
+            )
+            if unresolved and args.command != "collect":
+                print(f"WARNING: unresolved deliveries for {', '.join(unresolved)}; they do not block this run.")
 
             result, candidate_path = collect(state, args, sources, keywords, build_dir)
             if args.command != "collect" and not result.items:
@@ -170,7 +211,7 @@ def run_command(args, root):
                     "an empty digest was not generated or sent"
                 )
 
-            notes = collection_notes(result, sources)
+            notes = collection_notes(result, sources, unresolved)
             client = OpenAICompatibleClient(state)
             digest, rendered = create_digest(
                 result.items, run_date, notes, client,
@@ -185,11 +226,14 @@ def run_command(args, root):
                 return
 
             config = SMTPConfig.from_environment()
+            candidate_keys = [item.key for item in result.items]
             state.record_pending(
-                run_date, rendered.subject, digest, rendered.text, rendered.html,
-                [item.key for item in result.items],
+                run_date, rendered.subject, digest, rendered.text, rendered.html, candidate_keys,
             )
-            deliver_smtp(config, rendered.subject, rendered.text, rendered.html)
+            deliver_smtp(
+                config, rendered.subject, rendered.text, rendered.html,
+                state=state, run_date=run_date, keys=candidate_keys,
+            )
             state.mark_sent(run_date)
             print("SMTP accepted the digest; the daily run was recorded.")
 

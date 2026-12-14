@@ -168,6 +168,27 @@ class State:
             f"UPDATE items SET processed_at = ? WHERE key IN ({placeholders})",
             [timestamp, *keys],
         )
+        self.connection.commit()
+
+    def fail_run(self, run_date, keys):
+        """Record a delivery known not to have reached the server.
+
+        Its items are released so later digests can use them; a retry cannot duplicate
+        anything because the server never accepted the message.
+        """
+        with self.connection:
+            cursor = self.connection.execute(
+                "UPDATE runs SET status = 'failed' WHERE run_date = ? AND status IN ('sending', 'failed')",
+                (run_date,),
+            )
+            if cursor.rowcount != 1:
+                raise StateError(f"No undelivered saved digest exists for {run_date}")
+            if keys:
+                placeholders = ",".join("?" for _ in keys)
+                self.connection.execute(
+                    f"UPDATE items SET processed_at = NULL WHERE key IN ({placeholders})",
+                    list(keys),
+                )
 
     def get_model(self, key):
         row = self.connection.execute("SELECT response_text FROM model_cache WHERE cache_key = ?", (key,)).fetchone()
