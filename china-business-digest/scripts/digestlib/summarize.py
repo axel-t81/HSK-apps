@@ -292,11 +292,20 @@ def _numbers(text):
 
 
 # A dropped hedge is a tone problem; rejecting a faithful translation costs a whole day's
-# email, so accept the usual Chinese ways of expressing these limits.
-CHINESE_HEDGE = r"可能|或许|或可|也许|未必|或将|或会|或需|或须|有望|恐|不排除|可|能够"
+# email, so accept the usual Chinese ways of expressing these limits. A bare 可 is too weak
+# (可靠, 可见, 认可, 可是 and 即可 are not hedges), so accept 可 only as a modal verb.
+CHINESE_HEDGE = (
+    r"可能|或许|或可|也许|未必|或将|或会|或需|或须|有望|恐怕|不排除|可以|能够|有权"
+    r"|恐(?!慌|怖)"
+    r"|(?<![认可许即宁])可(?![是靠见能爱惜怜疑观笑行怕口取贵敬恶叹])"
+    r"|(?<![功智性技效本动太热风电核势水物氢阳产职])能(?![力源耗量])"
+)
+CHINESE_NEGATION = r"[不无未没]|非(?!常|洲)|禁止|严禁|切勿|勿"
+# "No. 2" is a numbered abbreviation, not a negation; contractions and "cannot" are negations.
+ENGLISH_NEGATION = r"\b(?:not|never|cannot)\b|\bno\b(?!\.?\s*\d)|n['’]t\b"
 CAVEAT_CHECKS = (
-    (r"\b(?:not|no|never)\b", re.IGNORECASE, r"[不无非未没]", "negation"),
-    (r"\bonly\b", re.IGNORECASE, r"[仅只]|不过|只是|光是", "only/just limitation"),
+    (ENGLISH_NEGATION, re.IGNORECASE, CHINESE_NEGATION, "negation"),
+    (r"\bonly\b", re.IGNORECASE, r"[仅只唯]|不过|只是|光是", "only/just limitation"),
     (r"\b(?:might|could|possibly)\b", re.IGNORECASE, CHINESE_HEDGE, "uncertainty"),
     # A capitalised "May" is the month, as in "from May 2024", not the verb.
     (r"\bmay\b", 0, CHINESE_HEDGE, "uncertainty"),

@@ -8,7 +8,7 @@ from . import __version__
 from .collect import collect_sources
 from .config import load_configuration
 from .emailer import DeliveryError, DeliveryNotSent, SMTPConfig, send_email
-from .errors import DigestError
+from .errors import DigestError, StateError
 from .http import Fetcher
 from .state import State, exclusive_file_lock
 from .summarize import create_digest
@@ -94,32 +94,62 @@ def print_collection(result, candidate_path):
     print(f"Candidates: {candidate_path}")
 
 
-def deliver_smtp(config, subject, text_body, html_body, state=None, run_date=None, keys=(), was_sent=False):
-    """Deliver and record exactly what is known about the outcome.
+def deliver_smtp(config, subject, text_body, html_body, state=None, run_date=None, keys=(), policy="release"):
+    """Attempt delivery and record the outcome on the saved run.
 
-    Neither failure blocks later days. A message the server never accepted is recorded as
-    `failed` and its items are released; an uncertain one stays `sending` and is disclosed
-    in later digests until it is resolved.
+    `policy` says what a definite refusal means for the saved run:
+    - "release": this attempt was the only one that could have delivered (a new digest or a
+      retry of a failed digest), so record it as failed and release its unused items;
+    - "keep_sending": an earlier attempt may already have delivered it, so it stays unresolved;
+    - "keep_sent": the digest was already delivered earlier, so it stays sent.
     """
     try:
         send_email(config, subject, text_body, html_body)
     except DeliveryNotSent as error:
-        retryable = state is not None and not was_sent
-        if retryable:
-            state.fail_run(run_date, keys)
-        advice = (
-            f"Run 'send --date {run_date}' to retry the saved digest, or leave it: "
-            "its items are available again for later digests."
-            if retryable else f"Run 'send --date {run_date} --force' to retry the saved digest."
-        )
+        if policy == "release" and state is not None:
+            try:
+                state.fail_run(run_date, keys)
+            except StateError as state_error:
+                raise DigestError(
+                    "SMTP delivery failed before the message was accepted "
+                    f"({error.cause}), but the failure could not be recorded: {state_error}"
+                ) from error
+        if policy == "release":
+            raise DigestError(
+                "SMTP delivery failed before the message was accepted, so it was not sent "
+                f"({error.cause}). Later runs are not blocked. Run 'send --date {run_date}' to "
+                "retry the saved digest, or leave it: any items not already delivered elsewhere "
+                "are available again for later digests."
+            ) from error
+        if policy == "keep_sending":
+            raise DigestError(
+                f"The resend was not accepted by the SMTP server ({error.cause}), but the earlier "
+                f"delivery for {run_date} remains unresolved. Later runs are not blocked. Check the "
+                f"mailbox, then run 'send --date {run_date} --mark-sent' if it arrived or "
+                f"'send --date {run_date} --force' to resend deliberately."
+            ) from error
         raise DigestError(
-            "SMTP delivery failed before the message was accepted, so it was not sent "
-            f"({error.cause}). Later runs are not blocked. {advice}"
+            f"The resend was not accepted by the SMTP server ({error.cause}); the digest for "
+            f"{run_date} had already been delivered earlier. Later runs are not blocked. "
+            f"Run 'send --date {run_date} --force' to retry the saved digest."
         ) from error
     except (DeliveryError, smtplib.SMTPException, OSError) as error:
         cause = error.cause if isinstance(error, DeliveryError) else f"{type(error).__name__}: {error}"
+        cause = " ".join(str(cause).split())[:240]
+        if policy == "keep_sent":
+            raise DigestError(
+                f"The resend outcome is uncertain ({cause}); the digest for {run_date} had already "
+                "been delivered earlier, so no automatic resend will happen."
+            ) from error
+        if policy == "keep_sending":
+            raise DigestError(
+                f"SMTP delivery outcome is uncertain ({cause}). The earlier delivery for {run_date} "
+                "remains unresolved and later runs are not blocked. "
+                f"Check the mailbox, then run 'send --date {run_date} --mark-sent' if it arrived "
+                f"or 'send --date {run_date} --force' to resend deliberately."
+            ) from error
         raise DigestError(
-            f"SMTP delivery outcome is uncertain ({' '.join(str(cause).split())[:240]}). "
+            f"SMTP delivery outcome is uncertain ({cause}). "
             f"The digest for {run_date} is saved and later runs are not blocked. "
             f"Check the mailbox, then run 'send --date {run_date} --mark-sent' if it arrived "
             f"or 'send --date {run_date} --force' to resend deliberately."
@@ -129,12 +159,23 @@ def deliver_smtp(config, subject, text_body, html_body, state=None, run_date=Non
 def deliver_saved(state, existing, run_date, message):
     """Deliver a digest generated earlier, without collecting or calling the model again."""
     keys = json.loads(existing["candidate_keys_json"])
+    prior = existing["status"]
+    # Resolve configuration before reserving state so a bad environment changes nothing.
     config = SMTPConfig.from_environment()
+    if prior == "failed":
+        state.reserve_retry(run_date, keys)
+        policy = "release"
+    elif prior == "sent":
+        state.mark_items_processed(keys)
+        policy = "keep_sent"
+    else:
+        # An interrupted or uncertain attempt may already have reached the mailbox.
+        state.mark_items_processed(keys)
+        policy = "keep_sending"
     deliver_smtp(
         config, existing["subject"], existing["text_body"], existing["html_body"],
-        state=state, run_date=run_date, keys=keys, was_sent=existing["status"] == "sent",
+        state=state, run_date=run_date, keys=keys, policy=policy,
     )
-    state.mark_items_processed(keys)
     state.mark_sent(run_date)
     print(message)
 

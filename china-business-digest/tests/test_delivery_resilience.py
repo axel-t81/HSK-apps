@@ -160,6 +160,15 @@ class DeliveryClassificationTests(unittest.TestCase):
 
         self.assertNotIn(b"plain body", bytes(recorded["wire"]))
 
+    def test_silence_before_data_is_accepted_is_definitely_not_sent(self):
+        # The DATA command went out, but the server never replied 354, so no body was sent.
+        factory, recorded = scripted_smtp(EHLO + OK + OK, drop_with=TimeoutError("timed out"))
+
+        with self.assertRaises(DeliveryNotSent):
+            self.send(factory)
+
+        self.assertNotIn(b"plain body", bytes(recorded["wire"]))
+
     def test_failures_before_the_body_are_definitely_not_sent(self):
         class RefusingLogin(UntrackedClient):
             def login(self, username, password):
@@ -412,6 +421,77 @@ class DeliveryPolicyTests(unittest.TestCase):
         self.assertIn("--force' to retry the saved digest", stderr)
         self.assertNotIn("available again for later digests", stderr)
 
+    def test_retry_reserves_sending_before_smtp_and_stays_unresolved_if_uncertain(self):
+        self.run_cli(
+            ["send", "--date", "2026-12-01"], listing(FIRST_ITEM),
+            mock.Mock(side_effect=DeliveryNotSent("TimeoutError: timed out")), expect_failure=True,
+        )
+        observed = {}
+
+        def uncertain_retry(*args, **kwargs):
+            with State(self.database) as state:
+                observed["status"] = state.get_run("2026-12-01")["status"]
+                observed["processed"] = state.connection.execute(
+                    "SELECT processed_at FROM items WHERE url = ?",
+                    ("https://example.cn/2026/tone.html",),
+                ).fetchone()[0]
+            raise DeliveryUncertain("SMTPServerDisconnected: Connection unexpectedly closed")
+
+        _, stderr = self.run_cli(
+            ["send", "--date", "2026-12-01"], listing(FIRST_ITEM),
+            mock.Mock(side_effect=uncertain_retry), expect_failure=True,
+        )
+
+        self.assertEqual("sending", observed["status"])
+        self.assertIsNotNone(observed["processed"])
+        self.assertIn("outcome is uncertain", stderr)
+        self.assertEqual("sending", self.run_status("2026-12-01"))
+        self.assertTrue(all(self.processed_dates().values()))
+        # The uncertain retry must not leave the date safely retryable again.
+        delivery = mock.Mock()
+        _, stderr = self.run_cli(
+            ["send", "--date", "2026-12-01"], listing(FIRST_ITEM), delivery, expect_failure=True,
+        )
+        self.assertIn("An uncertain delivery exists for 2026-12-01", stderr)
+        self.assertEqual(0, delivery.call_count)
+
+    def test_force_retry_of_uncertain_delivery_keeps_it_unresolved_on_refusal(self):
+        self.run_cli(
+            ["send", "--date", "2026-12-01"], listing(FIRST_ITEM),
+            mock.Mock(side_effect=DeliveryUncertain("SMTPServerDisconnected: Connection unexpectedly closed")),
+            expect_failure=True,
+        )
+
+        _, stderr = self.run_cli(
+            ["send", "--date", "2026-12-01", "--force"], listing(FIRST_ITEM),
+            mock.Mock(side_effect=DeliveryNotSent("TimeoutError: timed out")), expect_failure=True,
+        )
+
+        self.assertEqual("sending", self.run_status("2026-12-01"))
+        self.assertTrue(all(self.processed_dates().values()))
+        self.assertIn("remains unresolved", stderr)
+
+    def test_retry_releases_only_items_not_delivered_by_later_digest(self):
+        self.run_cli(
+            ["send", "--date", "2026-12-01"], listing(FIRST_ITEM, SECOND_ITEM),
+            mock.Mock(side_effect=DeliveryNotSent("TimeoutError: timed out")), expect_failure=True,
+        )
+        self.run_cli(["send", "--date", "2026-12-02"], listing(FIRST_ITEM), mock.Mock())
+        first_url = "https://example.cn/2026/tone.html"
+        second_url = "https://example.cn/2026/ttwo.html"
+        dates = self.processed_dates()
+        self.assertIsNotNone(dates[first_url])
+        self.assertIsNone(dates[second_url])
+
+        self.run_cli(
+            ["send", "--date", "2026-12-01"], listing(FIRST_ITEM),
+            mock.Mock(side_effect=DeliveryNotSent("TimeoutError: timed out")), expect_failure=True,
+        )
+
+        dates = self.processed_dates()
+        self.assertIsNotNone(dates[first_url])
+        self.assertIsNone(dates[second_url])
+
     def test_unclassified_smtp_error_stays_uncertain(self):
         _, stderr = self.run_cli(
             ["send", "--date", "2026-12-01"], listing(FIRST_ITEM),
@@ -604,6 +684,75 @@ class TranslationCaveatTests(unittest.TestCase):
         self.assertIn("changed numbers in developments[0].summary", message)
         self.assertIn("English-only ['10']", message)
         self.assertIn("Chinese-only ['5']", message)
+
+    def test_unrelated_ke_compounds_do_not_satisfy_the_hedge_check(self):
+        english = single_development(
+            "The tax office may adjust the interest charged on a related-party loan.",
+            "Interest adjustment", "记账人员应当完整保留双方约定的条款证据。",
+        )
+        connection = "记账人员应当完整保留双方约定的条款证据。"
+        for phrase in ("该规定可靠。", "由此可见其严格。", "这一做法得到认可。", "可是并未说明理由。"):
+            with self.subTest(phrase=phrase):
+                chinese = single_development(
+                    f"税务机关将调整关联方贷款的利息，{phrase}", "利息调整", connection,
+                    headline="利息与申报规则",
+                )
+                message = self.rejected(english, chinese)
+                self.assertIn("may have dropped uncertainty", message)
+
+    def test_standalone_modal_ke_is_still_accepted_for_may(self):
+        english = single_development(
+            "The tax office may adjust the interest charged on a related-party loan.",
+            "Interest adjustment", "记账人员应当完整保留双方约定的条款证据。",
+        )
+        connection = "记账人员应当完整保留双方约定的条款证据。"
+        for phrase in (
+            "税务机关可调整关联方贷款的利息。",
+            "税务机关可以调整关联方贷款的利息。",
+            "税务机关有权调整关联方贷款的利息。",
+            "税务机关能调整关联方贷款的利息。",
+        ):
+            with self.subTest(phrase=phrase):
+                chinese = single_development(phrase, "利息调整", connection, headline="利息与申报规则")
+                self.assertEqual(chinese, validate_translation(english, chinese, [OFFICIAL]))
+
+    def test_non_modal_neng_compounds_do_not_satisfy_the_hedge_check(self):
+        english = single_development(
+            "The tax office may adjust the interest charged on a related-party loan.",
+            "Interest adjustment", "记账人员应当完整保留双方约定的条款证据。",
+        )
+        connection = "记账人员应当完整保留双方约定的条款证据。"
+        for phrase in ("这项功能很重要。", "该部门职能有所调整。", "企业产能有所提升。"):
+            with self.subTest(phrase=phrase):
+                chinese = single_development(
+                    f"税务机关将调整关联方贷款的利息，{phrase}", "利息调整", connection,
+                    headline="利息与申报规则",
+                )
+                message = self.rejected(english, chinese)
+                self.assertIn("may have dropped uncertainty", message)
+
+    def test_numbered_abbreviation_is_not_mistaken_for_negation(self):
+        english = single_development(
+            "Citing STA Announcement 2026 No. 2, registration is due within 10 working days.",
+            "Registration deadline", "记账人员应当完整保留双方约定的条款证据。",
+        )
+        chinese = single_development(
+            "根据国家税务总局公告2026年第2号，应在10个工作日内办理登记。", "登记期限",
+            "记账人员应当完整保留双方约定的条款证据。", headline="登记与申报规则",
+        )
+        self.assertEqual(chinese, validate_translation(english, chinese, [OFFICIAL]))
+
+    def test_cannot_is_treated_as_negation(self):
+        english = single_development(
+            "The fee cannot be refunded once the filing is submitted.",
+            "Fee refund", "记账人员应当完整保留双方约定的条款证据。",
+        )
+        chinese = single_development(
+            "申报提交后，该费用可以退还。", "费用退还",
+            "记账人员应当完整保留双方约定的条款证据。", headline="费用与登记规则",
+        )
+        message = self.rejected(english, chinese)
+        self.assertIn("may have dropped negation", message)
 
 
 if __name__ == "__main__":

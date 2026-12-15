@@ -151,7 +151,7 @@ After inspecting a preview and configuring SMTP:
 Before SMTP is contacted, the app saves the complete bilingual email and a `sending` delivery record. Candidates are marked processed at that point so the same content cannot be sent twice by accident. The outcome is then recorded precisely:
 
 - **Accepted:** the record becomes `sent`. A later `send` for the same date does nothing.
-- **Failed before the server accepted the message** (DNS, connection, TLS, login, or an SMTP refusal): the record becomes `failed` and its items are released for later digests. The real cause is written to the log, nothing is blocked, and a later `send --date <date>` retries the saved digest without collecting or calling the model again.
+- **Failed before the server accepted the message** (DNS, connection, TLS, login, or an SMTP refusal): the record becomes `failed` and its items are released for later digests, except any item already delivered by another digest. The real cause is written to the log, nothing is blocked, and a later `send --date <date>` retries the saved digest without collecting or calling the model again. Retrying re-reserves the record as `sending` before SMTP is contacted, so an uncertain retry or an interrupted process cannot leave the date looking safe to retry again.
 - **Uncertain** (the connection failed after the message body was transmitted): the record stays `sending`, and that date refuses to send again until a person resolves it, so an unknown outcome never becomes an automatic duplicate.
 
 Neither kind of failure stops later days. An earlier uncertain delivery is named at the top of each later email's collection notes, with the commands that resolve it. SMTP cannot provide exactly-once delivery, so an uncertain outcome needs a human decision: check the mailbox and saved preview, then run `send --date <date> --mark-sent` if the message arrived, or `send --date <date> --force` to resend it deliberately.
@@ -160,7 +160,7 @@ Neither kind of failure stops later days. An earlier uncertain delivery is named
 .venv/bin/python -I scripts/digest.py send --force
 ```
 
-`--force` resends the saved digest for the given date, and `--mark-sent` records it as delivered without resending. Both flags only act on an existing saved delivery: if none exists for that date, they fail rather than starting a new collection or send.
+`--force` resends the saved digest for the given date, and `--mark-sent` records it as delivered without resending. A refused `--force` never downgrades a digest that was already sent or whose earlier attempt is unresolved: it stays `sent` or `sending` and is not released for reuse. Both flags only act on an existing saved delivery: if none exists for that date, they fail rather than starting a new collection or send.
 
 `--date YYYY-MM-DD` is available for testing and deliberate backdated previews. It does not change source publication dates. To resolve a delivery from an earlier date, combine it with the flag, for example `send --date 2026-11-14 --mark-sent`.
 

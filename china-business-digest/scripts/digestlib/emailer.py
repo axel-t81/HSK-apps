@@ -34,6 +34,7 @@ class _Progress:
         self.content_sent = False
         self.accepted = False
         self._in_data = False
+        self._body_phase = False
 
 
 def _track_body(smtp, progress):
@@ -44,30 +45,40 @@ def _track_body(smtp, progress):
     returns the server's final reply afterwards; a failure in between may or may not have
     reached the server.
     """
-    original_data, original_send = getattr(smtp, "data", None), getattr(smtp, "send", None)
-    if not callable(original_data) or not callable(original_send):
+    original_data = getattr(smtp, "data", None)
+    original_send = getattr(smtp, "send", None)
+    original_getreply = getattr(smtp, "getreply", None)
+    if not all(callable(method) for method in (original_data, original_send, original_getreply)):
         return None
 
     def data(message):
         progress._in_data = True
+        progress._body_phase = False
         try:
             reply = original_data(message)
         finally:
             progress._in_data = False
+            progress._body_phase = False
         progress.accepted = reply[0] == 250
         return reply
 
     def send(payload):
-        # Commands leave as text; only the message body itself is bytes.
-        if progress._in_data and isinstance(payload, (bytes, bytearray)):
+        # The body is transmitted only after the server accepts DATA with 354.
+        if progress._body_phase and isinstance(payload, (bytes, bytearray)):
             progress.content_sent = True
         return original_send(payload)
 
-    smtp.data, smtp.send = data, send
+    def getreply():
+        reply = original_getreply()
+        if progress._in_data and reply[0] == 354:
+            progress._body_phase = True
+        return reply
+
+    smtp.data, smtp.send, smtp.getreply = data, send, getreply
     progress.tracked = True
 
     def restore():
-        smtp.data, smtp.send = original_data, original_send
+        smtp.data, smtp.send, smtp.getreply = original_data, original_send, original_getreply
 
     return restore
 
