@@ -898,9 +898,18 @@ class CLIIntegrationTests(unittest.TestCase):
             with State(root / "build" / "state.sqlite3") as state:
                 self.assertEqual("sending", state.get_run("2026-01-01")["status"])
 
-            # A pending delivery from an earlier date blocks later scheduled sends.
-            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            # An uncertain delivery from an earlier date is disclosed, never a reason to stop later days:
+            # the second day fails only because this fixture has nothing new left to collect.
+            stderr = io.StringIO()
+            with mock.patch.object(cli, "Fetcher", FakeFetcher), \
+                    mock.patch.object(cli, "OpenAICompatibleClient", FakeClient), \
+                    mock.patch.object(cli, "utc_now", return_value=NOW), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(stderr), self.assertRaises(SystemExit):
                 cli.main(["send", "--date", "2026-01-02"], root=root)
+            self.assertIn("No fresh, recent unread, or unused official learning material", stderr.getvalue())
+            self.assertNotIn("uncertain delivery exists for 2026-01-01", stderr.getvalue())
+            with State(root / "build" / "state.sqlite3") as state:
+                self.assertEqual("sending", state.get_run("2026-01-01")["status"])
 
             with redirect_stdout(io.StringIO()):
                 cli.main(["send", "--date", "2026-01-01", "--mark-sent"], root=root)

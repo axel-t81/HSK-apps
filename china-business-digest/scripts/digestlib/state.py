@@ -159,7 +159,7 @@ class State:
         )
         self.connection.commit()
 
-    def mark_items_processed(self, keys, timestamp=None):
+    def _mark_items_processed(self, keys, timestamp=None):
         if not keys:
             return
         timestamp = timestamp or utc_now().isoformat()
@@ -168,6 +168,56 @@ class State:
             f"UPDATE items SET processed_at = ? WHERE key IN ({placeholders})",
             [timestamp, *keys],
         )
+
+    def mark_items_processed(self, keys, timestamp=None):
+        if not keys:
+            return
+        with self.connection:
+            self._mark_items_processed(keys, timestamp)
+
+    def reserve_retry(self, run_date, keys):
+        """Re-reserve a failed digest before another SMTP attempt.
+
+        While the attempt runs, the run is `sending` and its items are processed, so an
+        uncertain outcome or a crash leaves the date protected from automatic resends.
+        """
+        now = utc_now().isoformat()
+        with self.connection:
+            cursor = self.connection.execute(
+                "UPDATE runs SET status = 'sending' WHERE run_date = ? AND status = 'failed'",
+                (run_date,),
+            )
+            if cursor.rowcount != 1:
+                raise StateError(f"No failed saved digest exists for {run_date}")
+            self._mark_items_processed(keys, now)
+
+    def fail_run(self, run_date, keys):
+        """Record a delivery known not to have reached the server.
+
+        Its items are released unless another sent or in-flight digest already used them.
+        """
+        with self.connection:
+            cursor = self.connection.execute(
+                "UPDATE runs SET status = 'failed' WHERE run_date = ? AND status = 'sending'",
+                (run_date,),
+            )
+            if cursor.rowcount != 1:
+                raise StateError(f"No in-flight saved digest exists for {run_date}")
+            if not keys:
+                return
+            protected = set()
+            rows = self.connection.execute(
+                "SELECT candidate_keys_json FROM runs WHERE status IN ('sent', 'sending')"
+            ).fetchall()
+            for row in rows:
+                protected.update(json.loads(row["candidate_keys_json"]))
+            release = [key for key in dict.fromkeys(keys) if key not in protected]
+            if release:
+                placeholders = ",".join("?" for _ in release)
+                self.connection.execute(
+                    f"UPDATE items SET processed_at = NULL WHERE key IN ({placeholders})",
+                    release,
+                )
 
     def get_model(self, key):
         row = self.connection.execute("SELECT response_text FROM model_cache WHERE cache_key = ?", (key,)).fetchone()
@@ -220,7 +270,7 @@ class State:
                         text_body, html_body, json.dumps(candidate_keys),
                     ),
                 )
-                self.mark_items_processed(candidate_keys, now)
+                self._mark_items_processed(candidate_keys, now)
         except sqlite3.IntegrityError as error:
             raise StateError(f"A delivery record already exists for {run_date}") from error
 

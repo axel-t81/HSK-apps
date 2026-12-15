@@ -291,16 +291,40 @@ def _numbers(text):
     return values
 
 
+# A dropped hedge is a tone problem; rejecting a faithful translation costs a whole day's
+# email, so accept the usual Chinese ways of expressing these limits. A bare 可 is too weak
+# (可靠, 可见, 认可, 可是 and 即可 are not hedges), so accept 可 only as a modal verb.
+CHINESE_HEDGE = (
+    r"可能|或许|或可|也许|未必|或将|或会|或需|或须|有望|恐怕|不排除|可以|能够|有权"
+    r"|恐(?!慌|怖)"
+    r"|(?<![认可许即宁])可(?![是靠见能爱惜怜疑观笑行怕口取贵敬恶叹])"
+    r"|(?<![功智性技效本动太热风电核势水物氢阳产职])能(?![力源耗量])"
+)
+CHINESE_NEGATION = r"[不无未没]|非(?!常|洲)|禁止|严禁|切勿|勿"
+# "No. 2" is a numbered abbreviation, not a negation; contractions and "cannot" are negations.
+ENGLISH_NEGATION = r"\b(?:not|never|cannot)\b|\bno\b(?!\.?\s*\d)|n['’]t\b"
+CAVEAT_CHECKS = (
+    (ENGLISH_NEGATION, re.IGNORECASE, CHINESE_NEGATION, "negation"),
+    (r"\bonly\b", re.IGNORECASE, r"[仅只唯]|不过|只是|光是", "only/just limitation"),
+    (r"\b(?:might|could|possibly)\b", re.IGNORECASE, CHINESE_HEDGE, "uncertainty"),
+    # A capitalised "May" is the month, as in "from May 2024", not the verb.
+    (r"\bmay\b", 0, CHINESE_HEDGE, "uncertainty"),
+    (r"\bconsensus\b", re.IGNORECASE, r"共识", "consensus caveat"),
+)
+
+
 def _validate_caveat(field, english, chinese):
-    checks = [
-        (r"\b(?:not|no|never)\b", r"[不无非未]", "negation"),
-        (r"\bonly\b", r"[仅只]", "only/just limitation"),
-        (r"\b(?:may|might|could|possibly)\b", r"(?:可能|或许|或可|也许|未必)", "uncertainty"),
-        (r"\bconsensus\b", r"共识", "consensus caveat"),
-    ]
-    for pattern, chinese_pattern, label in checks:
-        if re.search(pattern, english, re.IGNORECASE) and not re.search(chinese_pattern, chinese):
-            raise SummaryError(f"Chinese translation may have dropped {label} in {field}")
+    for pattern, flags, chinese_pattern, label in CAVEAT_CHECKS:
+        match = re.search(pattern, english, flags)
+        if match and not re.search(chinese_pattern, chinese):
+            raise SummaryError(
+                f"Chinese translation may have dropped {label} "
+                f"(English '{match.group(0)}') in {field}"
+            )
+
+
+def _number_difference(counter):
+    return [format(value.normalize(), "f") for value in list(counter.elements())[:8]]
 
 
 def validate_translation(english, value, items):
@@ -324,8 +348,14 @@ def validate_translation(english, value, items):
         raise SummaryError("Chinese translation changed the learning-resource citation")
 
     for field, original, translated in _aligned_text_pairs(english, chinese):
-        if Counter(_numbers(original)) != Counter(_numbers(translated)):
-            raise SummaryError(f"Chinese translation changed numbers in {field}")
+        english_numbers, chinese_numbers = Counter(_numbers(original)), Counter(_numbers(translated))
+        if english_numbers != chinese_numbers:
+            # Name the difference so a rejected translation can be diagnosed from the log.
+            raise SummaryError(
+                f"Chinese translation changed numbers in {field}: "
+                f"English-only {_number_difference(english_numbers - chinese_numbers)}, "
+                f"Chinese-only {_number_difference(chinese_numbers - english_numbers)}"
+            )
         if _han_count(translated) < max(2, _latin_count(translated)):
             raise SummaryError(f"Chinese translation is mostly untranslated English in {field}")
         _validate_caveat(field, original, translated)

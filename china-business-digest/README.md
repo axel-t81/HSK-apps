@@ -90,7 +90,7 @@ DIGEST_LLM_JSON_MODE=1
 
 The base URL excludes `/chat/completions`; the app appends that path. HTTPS is required except for a local HTTP server such as `http://127.0.0.1:11434/v1`. A local server may leave the API key empty. Endpoint redirects are disabled so bearer credentials cannot be forwarded to another origin; configure the final working endpoint directly. Set `DIGEST_LLM_JSON_MODE=0` only if the endpoint does not support OpenAI-style JSON response mode.
 
-A run with candidates normally makes two model calls: one for the grounded English digest and one for its Simplified Chinese translation. Invalid or overlong output can trigger one correction call for that stage. Validated responses are cached by model, prompts, settings, and source content, so an unchanged preview does not consume more model credits; rejected answers are never cached, so a later run retries the model instead of reusing a bad response.
+A run with candidates normally makes two model calls: one for the grounded English digest and one for its Simplified Chinese translation. Invalid or overlong output can trigger one correction call for that stage. A rejected translation reports the field and either the English trigger word or the numbers that differ, so the cause can be read from the scheduler log. The bilingual checks accept the usual Chinese wording for hedged or limited statements (for example 可以 for permission and 不过 for "only") and treat a capitalised "May" as the month. Validated responses are cached by model, prompts, settings, and source content, so an unchanged preview does not consume more model credits; rejected answers are never cached, so a later run retries the model instead of reusing a bad response.
 
 **Privacy and cost:** public article titles, metadata, and bounded excerpts are sent to the configured provider. The app does not send SMTP credentials or recipient details to the model. Review your provider's data-retention terms and pricing before enabling scheduled runs.
 
@@ -148,15 +148,19 @@ After inspecting a preview and configuring SMTP:
 .venv/bin/python -I scripts/digest.py send
 ```
 
-Before SMTP is contacted, the app saves the complete bilingual email and a `sending` delivery record. Candidates are marked processed at that point so an uncertain retry cannot silently include them again. SMTP acceptance changes the record to `sent`. A second successful `send` for the same date does nothing.
+Before SMTP is contacted, the app saves the complete bilingual email and a `sending` delivery record. Candidates are marked processed at that point so the same content cannot be sent twice by accident. The outcome is then recorded precisely:
 
-SMTP cannot provide exactly-once delivery: a timeout or crash may leave uncertainty about whether the server accepted a message. The saved delivery stays in a `sending` state and blocks every later `send` run — including scheduled days — until you resolve it, so an uncertain retry never becomes an automatic duplicate. Check the mailbox and saved preview, then run `send --date <date> --force` to resend deliberately, or `send --date <date> --mark-sent` if the message arrived.
+- **Accepted:** the record becomes `sent`. A later `send` for the same date does nothing.
+- **Failed before the server accepted the message** (DNS, connection, TLS, login, or an SMTP refusal): the record becomes `failed` and its items are released for later digests, except any item already delivered by another digest. The real cause is written to the log, nothing is blocked, and a later `send --date <date>` retries the saved digest without collecting or calling the model again. Retrying re-reserves the record as `sending` before SMTP is contacted, so an uncertain retry or an interrupted process cannot leave the date looking safe to retry again.
+- **Uncertain** (the connection failed after the message body was transmitted): the record stays `sending`, and that date refuses to send again until a person resolves it, so an unknown outcome never becomes an automatic duplicate.
+
+Neither kind of failure stops later days. An earlier uncertain delivery is named at the top of each later email's collection notes, with the commands that resolve it. SMTP cannot provide exactly-once delivery, so an uncertain outcome needs a human decision: check the mailbox and saved preview, then run `send --date <date> --mark-sent` if the message arrived, or `send --date <date> --force` to resend it deliberately.
 
 ```bash
 .venv/bin/python -I scripts/digest.py send --force
 ```
 
-`--force` resends the saved digest for the current date, and `--mark-sent` records it as delivered without resending. Both flags only resolve an existing saved delivery: if no delivery has been attempted for that date, they fail rather than starting a new collection or send. This prevents a resend attempt from bypassing an unresolved delivery on another date.
+`--force` resends the saved digest for the given date, and `--mark-sent` records it as delivered without resending. A refused `--force` never downgrades a digest that was already sent or whose earlier attempt is unresolved: it stays `sent` or `sending` and is not released for reuse. Both flags only act on an existing saved delivery: if none exists for that date, they fail rather than starting a new collection or send.
 
 `--date YYYY-MM-DD` is available for testing and deliberate backdated previews. It does not change source publication dates. To resolve a delivery from an earlier date, combine it with the flag, for example `send --date 2026-11-14 --mark-sent`.
 
@@ -182,10 +186,16 @@ Write and explicitly load the 07:30 schedule:
 
 The environment file must be a regular, non-symlink file with mode `0600` or stricter. Existing plists are not overwritten unless `--force` is supplied. `--force --load` first unloads the existing label and then bootstraps the replacement. The plist contains absolute paths but no credentials. `RunAtLoad` is false, so installation does not trigger an immediate email.
 
-Logs go to `build/logs/launchd.stdout.log` and `build/logs/launchd.stderr.log`. If the Mac sleeps through the scheduled time, `launchd` runs the job at its next opportunity; the same-day send guard prevents an accidental duplicate. Inspect a loaded job with:
+Logs go to `build/logs/launchd.stdout.log` and `build/logs/launchd.stderr.log`. A failed run writes its reason to the stderr log, including the underlying SMTP error. If the Mac sleeps through the scheduled time, `launchd` runs the job at its next opportunity; the same-day send guard prevents an accidental duplicate. Inspect a loaded job with:
 
 ```bash
 launchctl print gui/$(id -u)/com.hskapps.china-business-digest
+```
+
+If that reports `Could not find service`, the plist is on disk but the job is not loaded and nothing will run. Load it again (this does not send anything immediately):
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.hskapps.china-business-digest.plist
 ```
 
 To unload it for the current login session, run `launchctl bootout gui/$(id -u)/com.hskapps.china-business-digest`. For a persistent disable, also remove `~/Library/LaunchAgents/com.hskapps.china-business-digest.plist`; leaving the plist in place can load the agent again at a later login.
