@@ -748,6 +748,111 @@ class LLMClientTests(unittest.TestCase):
             self.assertEqual((first_key, first), (third_key, third))
             state.close()
 
+    def test_translation_requests_have_a_larger_output_budget(self):
+        with tempfile.TemporaryDirectory() as temporary, State(Path(temporary) / "state.sqlite3") as state:
+            client = OpenAICompatibleClient(
+                state, base_url="https://llm.example/v1", model="test-model"
+            )
+            calls = []
+
+            class Response:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    pass
+
+                def read(self, limit):
+                    return json.dumps({
+                        "choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]
+                    }).encode()
+
+            class Opener:
+                def open(self, request, timeout):
+                    calls.append(request)
+                    return Response()
+
+            client.opener = Opener()
+            purposes = (
+                "initial-digest",
+                "digest-repair",
+                "simplified-chinese-translation",
+                "simplified-chinese-translation-repair",
+            )
+            for purpose in purposes:
+                client.generate("system", "user", purpose)
+
+            budgets = [json.loads(request.data)["max_tokens"] for request in calls]
+            self.assertEqual([4_000, 4_000, 12_000, 12_000], budgets)
+
+    def test_empty_length_limited_response_is_retried(self):
+        with tempfile.TemporaryDirectory() as temporary, State(Path(temporary) / "state.sqlite3") as state:
+            sleeps = []
+            client = OpenAICompatibleClient(
+                state, base_url="https://llm.example/v1", model="test-model", sleep=sleeps.append
+            )
+            calls = []
+            payloads = iter((
+                {"choices": [{"finish_reason": "length", "message": {"content": ""}}]},
+                {"choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]},
+            ))
+
+            class Response:
+                def __init__(self, payload):
+                    self.payload = payload
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    pass
+
+                def read(self, limit):
+                    return json.dumps(self.payload).encode()
+
+            class Opener:
+                def open(self, request, timeout):
+                    calls.append(request)
+                    return Response(next(payloads))
+
+            client.opener = Opener()
+            _, content = client.generate("system", "user", "initial-digest")
+
+            self.assertEqual("{}", content)
+            self.assertEqual(2, len(calls))
+            self.assertEqual([1.0], sleeps)
+
+    def test_persistent_token_exhaustion_has_an_actionable_error(self):
+        with tempfile.TemporaryDirectory() as temporary, State(Path(temporary) / "state.sqlite3") as state:
+            client = OpenAICompatibleClient(
+                state, base_url="https://llm.example/v1", model="test-model", sleep=lambda _: None
+            )
+            calls = []
+
+            class Response:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    pass
+
+                def read(self, limit):
+                    return json.dumps({
+                        "choices": [{"finish_reason": "length", "message": {"content": ""}}]
+                    }).encode()
+
+            class Opener:
+                def open(self, request, timeout):
+                    calls.append(request)
+                    return Response()
+
+            client.opener = Opener()
+            with self.assertRaisesRegex(
+                SummaryError, "exhausted its 4000-token output budget.*finish_reason=length"
+            ):
+                client.generate("system", "user", "initial-digest")
+            self.assertEqual(2, len(calls))
+
 
     def test_redirected_llm_endpoint_fails_without_forwarding_credentials(self):
         with tempfile.TemporaryDirectory() as temporary:
