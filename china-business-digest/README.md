@@ -10,7 +10,7 @@ There is no website and no general search-engine integration.
 
 Each email contains:
 
-1. **English first — at most 600 English words.** The count includes the English narrative and shared English source/collection notes, but excludes URLs and the Chinese translation.
+1. **English first — at most 600 English words.** The count includes the English narrative and shared English source/collection notes, but excludes URLs and the Chinese translation. Development summaries have a soft writing target of roughly 800 characters; exceeding that target alone does not reject an otherwise valid digest within the overall word limit.
 2. **Simplified Chinese underneath (`zh-Hans`).** This is a translation of the validated English digest, not an independently selected or rewritten summary. Section order, facts, caveats, and source IDs must match.
 3. **One shared, numbered source list.** Every summary citation must resolve to a collected item; model-invented links are rejected.
 

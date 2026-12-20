@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 from .errors import ConfigurationError, SummaryError
 from .util import json_hash
 
-PROMPT_VERSION = "2026-12-20.1"
+PROMPT_VERSION = "2026-12-20.2"
 DEFAULT_MAX_TOKENS = 4_000
 TRANSLATION_MAX_TOKENS = 12_000
 SYSTEM_PROMPT = """You prepare a grounded English educational digest about Chinese bookkeeping,
@@ -49,10 +49,12 @@ the guidance helps a beginner understand. Never describe the item as newly publi
 When response_mode is recent_unread, treat the items as earlier material not sent before; do not call them
 "today's" news or imply that their publication date is the run date.
 Use pulse only for practitioner_industry or community sources. Prefer current, substantive items over duplicates.
-Plain text values only, no Markdown or URLs. Character limits include spaces after whitespace
-normalization: headline 4–140; development title 3–140, summary 10–800, connection 10–600;
-pulse text 10–700; learning-resource title 3–160 and description 10–500. Aim for a complete
-digest of at most 500 English words so source references and notes also fit under a hard
+Plain text values only, no Markdown or URLs. Hard character limits include spaces after whitespace
+normalization: headline 4–140; development title 3–140, connection 10–600;
+pulse text 10–700; learning-resource title 3–160 and description 10–500.
+Development summaries have a 10-character minimum and a soft target of roughly 800 characters,
+not a hard maximum; the overall English email word budget is the binding summary-length constraint.
+Aim for a complete digest of at most 500 English words so source references and notes also fit under a hard
 600-word English limit."""
 
 TRANSLATION_PROMPT = """You are a faithful translation engine. Translate the supplied, already validated
