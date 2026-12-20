@@ -489,10 +489,10 @@ class SummaryAndRenderingTests(unittest.TestCase):
         self.assertEqual(chinese_digest(item), digest["zh-Hans"])
         self.assertLessEqual(rendered.word_count, 600)
 
-    def test_overlong_summary_correction_receives_exact_character_budget(self):
+    def test_summary_soft_target_does_not_force_a_correction(self):
         item = make_item()
-        long_digest = valid_digest(item, summary="x" * 801)
-        short_digest = valid_digest(item)
+        long_summary = ("word " * 173).strip() + " endings"
+        long_digest = valid_digest(item, summary=long_summary)
 
         class FakeClient:
             def __init__(self):
@@ -502,23 +502,21 @@ class SummaryAndRenderingTests(unittest.TestCase):
                 self.calls.append((purpose, system, user))
                 if purpose == "initial-digest":
                     return "k-initial", json.dumps(long_digest)
-                if purpose == "digest-repair":
-                    return "k-repair", json.dumps(short_digest)
                 return "k-translation", json.dumps(chinese_digest(item))
 
             def commit(self, cache_key, content):
                 pass
 
         client = FakeClient()
-        create_digest([item], "2026-11-14", [], client)
-        initial_system = client.calls[0][1]
-        correction = json.loads(client.calls[1][2])
-        self.assertIn("10–800", initial_system)
+        digest, rendered = create_digest([item], "2026-11-14", [], client)
         self.assertEqual(
-            "developments[0].summary has 801 characters; expected 10–800",
-            correction["problem"],
+            ["initial-digest", "simplified-chinese-translation"],
+            [call[0] for call in client.calls],
         )
-        self.assertIn("character limits", correction["requirements"])
+        self.assertEqual(long_summary, digest["en"]["developments"][0]["summary"])
+        self.assertIn("soft target", client.calls[0][1])
+        self.assertIn("800 characters", client.calls[0][1])
+        self.assertLessEqual(rendered.word_count, 600)
 
     def test_bilingual_email_places_chinese_below_english_without_using_word_budget(self):
         item = make_item()

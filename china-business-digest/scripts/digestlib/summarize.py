@@ -11,12 +11,13 @@ MAX_BODY_WORDS = 600
 MAX_ITEM_CHARACTERS = 6_000
 
 
-def _plain_text(value, field, minimum, maximum):
+def _plain_text(value, field, minimum, maximum=None):
     if not isinstance(value, str):
         raise SummaryError(f"{field} must be text")
     value = " ".join(value.split())
-    if not minimum <= len(value) <= maximum:
-        raise SummaryError(f"{field} has {len(value)} characters; expected {minimum}–{maximum}")
+    if len(value) < minimum or (maximum is not None and len(value) > maximum):
+        expected = f"{minimum}–{maximum}" if maximum is not None else f"at least {minimum}"
+        raise SummaryError(f"{field} has {len(value)} characters; expected {expected}")
     if "http://" in value.lower() or "https://" in value.lower():
         raise SummaryError(f"{field} contains an unapproved URL")
     return value
@@ -55,7 +56,7 @@ def validate_digest(value, items, learning_only=False):
             raise SummaryError(f"{field} has an invalid shape")
         developments.append({
             "title": _plain_text(raw["title"], field + ".title", 3, 140),
-            "summary": _plain_text(raw["summary"], field + ".summary", 10, 800),
+            "summary": _plain_text(raw["summary"], field + ".summary", 10),
             "connection": _plain_text(raw["connection"], field + ".connection", 10, 600),
             "source_ids": _source_ids(raw["source_ids"], by_id, field + ".source_ids"),
         })
@@ -403,7 +404,8 @@ def _english_digest(items, run_date, notes, client, learning_only=False, recent_
                 "problem": str(error),
                 "requirements": (
                     "Keep only grounded facts and valid supplied source IDs; no URLs in values. "
-                    "Respect all character limits in the system prompt; rewrite overlong values to fit."
+                    "Respect all hard character limits in the system prompt; rewrite values that "
+                    "exceed those limits or cause the overall English word budget to be exceeded."
                 ),
                 "original_request": request,
                 "previous_model_output": raw,
