@@ -8,7 +8,9 @@ from urllib.parse import urlsplit
 from .errors import ConfigurationError, SummaryError
 from .util import json_hash
 
-PROMPT_VERSION = "2026-12-15.1"
+PROMPT_VERSION = "2026-12-20.1"
+DEFAULT_MAX_TOKENS = 4_000
+TRANSLATION_MAX_TOKENS = 12_000
 SYSTEM_PROMPT = """You prepare a grounded English educational digest about Chinese bookkeeping,
 small businesses, and tax obligations. Its goal is to help the reader understand the zeitgeist,
 structure, and environment of local Chinese small-business bookkeepers, their clients, and the
@@ -93,9 +95,15 @@ class OpenAICompatibleClient:
 
     def generate(self, system, user, purpose):
         """Return (cache_key, content); nothing is cached until commit() after validation."""
+        max_tokens = (
+            TRANSLATION_MAX_TOKENS
+            if purpose.startswith("simplified-chinese-translation")
+            else DEFAULT_MAX_TOKENS
+        )
         cache_key = json_hash({
             "version": PROMPT_VERSION, "purpose": purpose, "base_url": self.base_url,
-            "model": self.model, "json_mode": self.json_mode, "system": system, "user": user,
+            "model": self.model, "json_mode": self.json_mode, "max_tokens": max_tokens,
+            "system": system, "user": user,
         })
         cached = self.state.get_model(cache_key)
         if cached is not None:
@@ -107,7 +115,7 @@ class OpenAICompatibleClient:
                 {"role": "user", "content": user},
             ],
             "temperature": 0.2,
-            "max_tokens": 4000,
+            "max_tokens": max_tokens,
         }
         if self.json_mode:
             payload["response_format"] = {"type": "json_object"}
@@ -127,10 +135,25 @@ class OpenAICompatibleClient:
                         raise SummaryError("LLM response exceeded 2 MB")
                     data = json.loads(body.decode("utf-8"))
                 content = data["choices"][0]["message"]["content"]
+                finish_reason = data["choices"][0].get("finish_reason")
                 if isinstance(content, list):
                     content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
                 if not isinstance(content, str) or not content.strip():
-                    raise SummaryError("LLM returned an empty or unsupported response")
+                    if finish_reason == "length":
+                        detail = (
+                            f"LLM exhausted its {max_tokens}-token output budget before returning "
+                            "content (finish_reason=length)"
+                        )
+                    else:
+                        detail = (
+                            "LLM returned an empty or unsupported response "
+                            f"(finish_reason={finish_reason or 'unknown'})"
+                        )
+                    last_error = SummaryError(detail)
+                    if attempt == 1:
+                        raise last_error
+                    self.sleep(1.0)
+                    continue
                 return cache_key, content
             except urllib.error.HTTPError as error:
                 if 300 <= error.code < 400:
